@@ -286,6 +286,11 @@ async def execute_suggestion(
     )
     client = transport or _default_transport(live)
 
+    # A cancel (Harbinger opt out) may have landed while the gates above ran.
+    await db.refresh(suggestion, ["status"])
+    if suggestion.status not in (SuggestionStatus.APPROVED, SuggestionStatus.SCHEDULED):
+        raise ExecutionBlocked(f"suggestion is {suggestion.status}, not approved")
+
     suggestion.attempts += 1
     try:
         result = await _dispatch(client, live, suggestion, target, text)
