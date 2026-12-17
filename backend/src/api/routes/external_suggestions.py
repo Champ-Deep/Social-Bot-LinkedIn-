@@ -20,7 +20,7 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +46,14 @@ KEEP_TARGET_STATUS = (
     TargetStatus.INTERESTED,
     TargetStatus.BOOKED,
 )
+# Not yet sent or failed. BLOCKED is included: an operator can re-approve a blocked row.
+CANCELLABLE = (
+    SuggestionStatus.PENDING,
+    SuggestionStatus.APPROVED,
+    SuggestionStatus.SCHEDULED,
+    SuggestionStatus.BLOCKED,
+)
+CANCEL_REASON = "cancelled by Harbinger: recipient opted out"
 
 
 class ExternalTarget(BaseModel):
@@ -251,25 +259,54 @@ async def create_external_suggestion(
     return await _out(db, row)
 
 
+def _external_where(suggestion_id: str, org_id: str) -> tuple:
+    try:
+        key = uuid.UUID(suggestion_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="suggestion_not_found")
+    return (
+        OutreachSuggestion.id == key,
+        OutreachSuggestion.org_id == uuid.UUID(org_id),
+        OutreachSuggestion.external_ref.is_not(None),  # never expose the agent's own rows
+    )
+
+
+async def _external_row(db: AsyncSession, suggestion_id: str, org_id: str) -> OutreachSuggestion:
+    row = (
+        await db.execute(select(OutreachSuggestion).where(*_external_where(suggestion_id, org_id)))
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="suggestion_not_found")
+    return row
+
+
 @router.get("/{suggestion_id}")
 async def get_external_suggestion(
     suggestion_id: str,
     org_id: str = Depends(require_service_token),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    try:
-        key = uuid.UUID(suggestion_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="suggestion_not_found")
-    row = (
-        await db.execute(
-            select(OutreachSuggestion).where(
-                OutreachSuggestion.id == key,
-                OutreachSuggestion.org_id == uuid.UUID(org_id),
-                OutreachSuggestion.external_ref.is_not(None),  # never expose the agent's own rows
-            )
+    return await _out(db, await _external_row(db, suggestion_id, org_id))
+
+
+@router.post("/{suggestion_id}/cancel")
+async def cancel_external_suggestion(
+    suggestion_id: str,
+    org_id: str = Depends(require_service_token),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Withdraw a handed-off message that has not gone out (the recipient opted out).
+
+    Idempotent. One conditional UPDATE, so a row already sent or failed keeps its
+    status and the response says so: the caller records what really happened.
+    """
+    await db.execute(
+        update(OutreachSuggestion)
+        .where(
+            *_external_where(suggestion_id, org_id),
+            OutreachSuggestion.status.in_(CANCELLABLE),
         )
-    ).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=404, detail="suggestion_not_found")
-    return await _out(db, row)
+        .values(status=SuggestionStatus.CANCELLED, error=CANCEL_REASON)
+    )
+    await db.commit()
+    return await _out(db, await _external_row(db, suggestion_id, org_id))

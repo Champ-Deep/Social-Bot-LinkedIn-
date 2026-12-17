@@ -447,3 +447,58 @@ async def test_suppressed_target_is_found_through_a_case_variant_handle(
         },
     )
     await _assert_blocked_and_never_sent(env, res, transport, rate_limiter)
+
+
+# ----------------------------------------------------------------------
+# Cancel: Harbinger withdraws a queued message when the recipient opts out
+# ----------------------------------------------------------------------
+
+
+async def _cancel(env, suggestion_id, token=TOKEN):
+    return await env["client"].post(f"{PATH}/{suggestion_id}/cancel", headers=_auth(token=token))
+
+
+async def test_cancel_stops_a_queued_row_and_is_idempotent(env, transport, rate_limiter, in_hours):
+    created = (await _post(env)).json()
+    first = await _cancel(env, created["id"])
+    assert first.status_code == 200
+    assert first.json()["status"] == "blocked"
+    assert first.json()["reason"] == "cancelled by Harbinger: recipient opted out"
+    again = await _cancel(env, created["id"])
+    assert again.status_code == 200
+    assert again.json() == first.json()
+
+    await _run_due(env, transport, rate_limiter)
+    assert transport.calls == []
+    assert (await _get(env, created["id"])).json()["status"] == "blocked"
+
+
+async def test_cancel_after_send_reports_sent_and_changes_nothing(env, transport, rate_limiter, in_hours):
+    created = (await _post(env)).json()
+    await _run_due(env, transport, rate_limiter)
+    res = await _cancel(env, created["id"])
+    assert res.status_code == 200
+    assert res.json()["status"] == "sent"  # the caller records the lost race, never "cancelled"
+
+
+async def test_cancel_landing_mid_run_is_seen_before_dispatch(env, transport, rate_limiter, in_hours, monkeypatch):
+    created = (await _post(env)).json()
+    real = executor.load_live_account
+
+    async def cancel_then_load(db, account_id):
+        # run_due already holds the row as approved; the cancel commits on another session.
+        assert (await _cancel(env, created["id"])).json()["status"] == "blocked"
+        return await real(db, account_id)
+
+    monkeypatch.setattr(executor, "load_live_account", cancel_then_load)
+    result = await _run_due(env, transport, rate_limiter)
+    assert result["sent"] == []
+    assert transport.calls == []
+
+
+async def test_cancel_auth_and_unknown_ids(env):
+    created = (await _post(env)).json()
+    assert (await _cancel(env, created["id"], token="wrong")).status_code == 401
+    assert (await _cancel(env, "not-a-uuid")).status_code == 404
+    assert (await _cancel(env, str(uuid.uuid4()))).status_code == 404
+    assert (await _get(env, created["id"])).json()["status"] == "approved"
